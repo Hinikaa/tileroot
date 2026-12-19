@@ -6,7 +6,7 @@ _tileroot() {
 
     local commands="dump restore doctor"
     local dump_opts="--workspace -o --pretty --verbose"
-    local restore_opts="--dry-run --verbose"
+    local restore_opts="--dry-run --timeout --verbose"
 
     if [[ $cword -eq 1 ]]; then
         COMPREPLY=($(compgen -W "$commands --version --help" -- "$cur"))
@@ -23,7 +23,7 @@ _tileroot() {
             ;;
         restore)
             case "$prev" in
-                --dry-run|--verbose) ;;
+                --dry-run|--timeout|--verbose) ;;
                 *) _filedir 'json' ;;
             esac
             COMPREPLY+=($(compgen -W "$restore_opts" -- "$cur"))

@@ -25,6 +25,7 @@ _tileroot() {
         restore)
             _arguments \
                 '--dry-run[show planned placement without doing it]' \
+                '--timeout[wait up to N seconds for unmatched windows]:seconds:' \
                 '--verbose[diagnostic output]' \
                 '1:session file:_files -g "*.json"'
             ;;

@@ -6,15 +6,18 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <unordered_set>
 
 #include "backend.h"
 #include "matcher.h"
 #include "session.h"
+#include "timeout.h"
 
 namespace {
 
-constexpr auto kDefaultTimeout = std::chrono::milliseconds(5000);  // Section 2A
+constexpr auto kDefaultIpcTimeout = std::chrono::milliseconds(5000);    // Section 2A
+constexpr auto kDefaultMatchTimeout = std::chrono::milliseconds(15000); // heavy apps (Steam) need >5s
 
 std::atomic<bool> g_interrupted{false};
 void handle_sigint(int) { g_interrupted.store(true); }
@@ -57,7 +60,7 @@ void log_ipc_failure(const std::exception& e, const std::string& context = "erro
 
 void print_usage() {
     std::cerr << "usage: tileroot dump [--workspace NAME] [-o FILE] [--pretty] [--verbose]\n"
-                 "       tileroot restore [FILE] [--dry-run] [--verbose]\n"
+                 "       tileroot restore [FILE] [--dry-run] [--timeout SECONDS] [--verbose]\n"
                  "       tileroot doctor [FILE]\n"
                  "       tileroot --version | --help\n";
 }
@@ -118,7 +121,7 @@ bool atomic_write(const std::string& path, const std::string& content) {
 }
 
 int run_dump(const std::string& workspace_filter, const std::string& out_file, bool pretty, bool verbose) {
-    auto backend = detect_backend(kDefaultTimeout);
+    auto backend = detect_backend(kDefaultIpcTimeout);
     if (!backend) {
         log_wm_detection_failure();
         return 1;
@@ -162,8 +165,10 @@ int run_dump(const std::string& workspace_filter, const std::string& out_file, b
 // ws.layout, not ws.floating), so it always needs floating explicitly OFF.
 void collect_slots(const LayoutNode& node, const std::string& ws_name, bool needs_placement,
                     std::vector<WindowInfo>& slots, std::vector<std::string>& slot_workspace,
-                    std::vector<bool>& slot_needs_placement, std::vector<bool>& slot_is_floating) {
+                    std::vector<bool>& slot_needs_placement, std::vector<bool>& slot_is_floating,
+                    std::vector<size_t>* leaf_slots) {
     if (node.type == LayoutNode::Type::Window) {
+        if (leaf_slots) leaf_slots->push_back(slots.size());
         slots.push_back(*node.window);
         slot_workspace.push_back(ws_name);
         slot_needs_placement.push_back(needs_placement);
@@ -172,11 +177,12 @@ void collect_slots(const LayoutNode& node, const std::string& ws_name, bool need
     }
     for (const auto& child : node.children) {
         collect_slots(child, ws_name, needs_placement, slots, slot_workspace, slot_needs_placement,
-                      slot_is_floating);
+                      slot_is_floating, leaf_slots);
     }
 }
 
-int run_restore(const std::string& file_arg, bool dry_run, bool verbose) {
+int run_restore(const std::string& file_arg, bool dry_run, std::chrono::milliseconds match_timeout,
+                bool verbose) {
     std::string path = file_arg.empty() ? "session.json" : file_arg;
     SessionFile session;
     std::string load_err;
@@ -194,7 +200,7 @@ int run_restore(const std::string& file_arg, bool dry_run, bool verbose) {
             break;
     }
 
-    auto current = detect_backend(kDefaultTimeout);
+    auto current = detect_backend(kDefaultIpcTimeout);
     if (!current) {
         log_wm_detection_failure();
         return 1;
@@ -236,10 +242,27 @@ int run_restore(const std::string& file_arg, bool dry_run, bool verbose) {
         return 0;
     }
 
+    // Capture the user's originally focused workspace before prepare_tree_layout
+    // switches through target workspaces; restore it at the end of both the i3
+    // append_layout path and the Sway/i3 reconstruction path.
+    const std::string original_workspace = current->focused_workspace();
+    auto restore_original_focus = [&]() {
+        if (original_workspace.empty()) return;
+        if (!current->focus_workspace(original_workspace)) {
+            std::cerr << "warning: could not restore previously focused workspace `" << original_workspace
+                      << "`\n";
+        }
+    };
+
     std::vector<WindowInfo> slots;
     std::vector<std::string> slot_workspace;
     std::vector<bool> slot_needs_placement;
     std::vector<bool> slot_is_floating;
+    struct WorkspaceRestoreTask {
+        const WorkspaceSession* ws = nullptr;
+        std::vector<size_t> leaf_slots;
+    };
+    std::vector<WorkspaceRestoreTask> tree_tasks;
     for (const auto& ws : session.workspaces) {
         if (ws.layout) {
             // Try the WM's native tree-reconstruction mechanism first
@@ -247,20 +270,38 @@ int run_restore(const std::string& file_arg, bool dry_run, bool verbose) {
             // skipped for this workspace's tiled slots below, since the WM
             // itself will place relaunched windows correctly via swallow
             // matching. Falls back to per-window geometry placement
-            // (place_window) if unsupported (Hyprland) or the attempt fails.
+            // (place_window) if unsupported (Hyprland) or, for sway/i3, to
+            // post-match tree reconstruction via build_tree_restore_commands.
             bool tree_ready = current->prepare_tree_layout(*ws.layout, ws.name);
+            const bool can_reconstruct = current->supports_tree_reconstruction();
+            const bool post_reconstruct = !tree_ready && can_reconstruct;
+            const bool tiled_needs_placement = !tree_ready && !can_reconstruct;
             if (verbose) {
                 std::cerr << "verbose: tree layout for workspace " << ws.name << ": "
-                          << (tree_ready ? "prepared" : "unavailable, using geometry placement") << "\n";
+                          << (tree_ready ? "prepared"
+                                         : (post_reconstruct ? "will reconstruct after matching"
+                                                             : "unavailable, using geometry placement"))
+                          << "\n";
             }
-            collect_slots(*ws.layout, ws.name, /*needs_placement=*/!tree_ready, slots, slot_workspace,
-                          slot_needs_placement, slot_is_floating);
+            WorkspaceRestoreTask task;
+            task.ws = &ws;
+            collect_slots(*ws.layout, ws.name, tiled_needs_placement, slots, slot_workspace,
+                          slot_needs_placement, slot_is_floating,
+                          post_reconstruct ? &task.leaf_slots : nullptr);
+            if (post_reconstruct) tree_tasks.push_back(std::move(task));
         }
         for (const auto& w : ws.floating) {
             slots.push_back(w);
             slot_workspace.push_back(ws.name);
             slot_needs_placement.push_back(true);  // floating windows are never part of the tiled tree-layout
             slot_is_floating.push_back(true);
+        }
+    }
+    restore_original_focus();
+    std::vector<bool> slot_deferred_tree(slots.size(), false);
+    for (const auto& planned : tree_tasks) {
+        for (size_t slot_idx : planned.leaf_slots) {
+            if (slot_idx < slot_deferred_tree.size()) slot_deferred_tree[slot_idx] = true;
         }
     }
     if (slots.empty()) {
@@ -290,23 +331,102 @@ int run_restore(const std::string& file_arg, bool dry_run, bool verbose) {
     std::signal(SIGINT, handle_sigint);  // Section 4A
 
     WindowMatcher::Config cfg;
-    cfg.timeout = kDefaultTimeout;
+    cfg.timeout = match_timeout;
+    bool placement_error = false;
+    std::vector<bool> slot_placement_failed(slots.size(), false);
     WindowMatcher matcher(
         cfg, [&](const std::string& wm_class) { return current->list_windows(wm_class); },
         [&](const std::string& window_id, size_t slot_index, const WindowInfo& slot) {
             if (slot_needs_placement[slot_index]) {
-                current->place_window(window_id, slot, slot_workspace[slot_index], slot_is_floating[slot_index]);
+                try {
+                    if (!current->place_window(window_id, slot, slot_workspace[slot_index],
+                                               slot_is_floating[slot_index])) {
+                        placement_error = true;
+                        slot_placement_failed[slot_index] = true;
+                    }
+                } catch (const std::exception& e) {
+                    placement_error = true;
+                    slot_placement_failed[slot_index] = true;
+                    log_ipc_failure(e, "warning: could not place window: ");
+                }
             }
         });
 
-    auto results = matcher.restore_all(slots, &g_interrupted, pre_existing);
+    std::vector<WindowMatcher::Result> results;
+    try {
+        results = matcher.restore_all(slots, &g_interrupted, pre_existing);
+    } catch (const std::exception& e) {
+        log_ipc_failure(e, "error: window matching failed: ");
+        return 1;
+    }
 
-    int placed = 0, failed = 0;
-    for (const auto& r : results) {
+    bool reconstruct_ok = true;
+    if (!g_interrupted.load() && !tree_tasks.empty()) {
+        std::vector<WorkspaceTreeRestore> tasks;
+        tasks.reserve(tree_tasks.size());
+        for (const auto& planned : tree_tasks) {
+            WorkspaceTreeRestore task;
+            task.layout = planned.ws->layout ? &*planned.ws->layout : nullptr;
+            task.workspace = planned.ws->name;
+            task.output = planned.ws->output;
+            task.matched_ids.reserve(planned.leaf_slots.size());
+            for (size_t slot_idx : planned.leaf_slots) {
+                const auto& r = results[slot_idx];
+                task.matched_ids.push_back(r.status == WindowMatcher::Status::Placed ? r.window_id
+                                                                                     : std::string());
+            }
+            tasks.push_back(std::move(task));
+        }
+        try {
+            if (verbose) {
+                std::cerr << "verbose: reconstructing tiled tree for " << tasks.size() << " workspace(s)\n";
+            }
+            reconstruct_ok = current->reconstruct_tree_layouts(tasks);
+            if (!reconstruct_ok) std::cerr << "warning: some layout reconstruction commands failed\n";
+        } catch (const std::exception& e) {
+            reconstruct_ok = false;
+            log_ipc_failure(e, "error: could not reconstruct workspace layout: ");
+        }
+    }
+
+    // Output binding is independent of tree reconstruction: bind every
+    // workspace that actually received at least one restored window (tiled or
+    // floating, i3 append_layout success or Sway/i3 fallback reconstruction).
+    std::vector<bool> slot_restored(slots.size(), false);
+    const bool interrupted_now = g_interrupted.load();
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (results[i].status == WindowMatcher::Status::Placed && !slot_placement_failed[i] &&
+            !(interrupted_now && slot_deferred_tree[i])) {
+            slot_restored[i] = true;
+        }
+    }
+    try {
+        for (const auto& target : collect_output_bind_targets(session, slot_workspace, slot_restored)) {
+            if (verbose) {
+                std::cerr << "verbose: binding workspace " << target.workspace << " to output " << target.output
+                          << "\n";
+            }
+            current->bind_workspace_output(target.workspace, target.output);
+        }
+    } catch (const std::exception& e) {
+        log_ipc_failure(e, "warning: could not bind workspace output: ");
+    }
+    restore_original_focus();
+
+    int placed = 0, failed = 0, matched_unplaced = 0;
+    for (size_t i = 0; i < results.size(); ++i) {
+        const auto& r = results[i];
         switch (r.status) {
             case WindowMatcher::Status::Placed:
-                ++placed;
-                if (verbose) std::cerr << "verbose: placed " << r.wm_class << " -> " << r.window_id << "\n";
+                if (slot_placement_failed[i]) {
+                    ++failed;
+                    std::cerr << "warning: could not place window for " << r.wm_class << "\n";
+                } else if (interrupted_now && slot_deferred_tree[i]) {
+                    ++matched_unplaced;
+                } else {
+                    ++placed;
+                    if (verbose) std::cerr << "verbose: placed " << r.wm_class << " -> " << r.window_id << "\n";
+                }
                 break;
             case WindowMatcher::Status::LaunchFailed:
                 ++failed;
@@ -322,12 +442,18 @@ int run_restore(const std::string& file_arg, bool dry_run, bool verbose) {
         }
     }
 
-    if (g_interrupted.load()) {
+    if (interrupted_now) {
         std::cerr << placed << " of " << results.size() << " windows restored before interrupt\n";
+        if (matched_unplaced > 0) {
+            std::cerr << "warning: " << matched_unplaced
+                      << " matched tiled window(s) were not moved because layout reconstruction was skipped after "
+                         "interrupt\n";
+        }
         return 1;
     }
     std::cout << placed << " of " << results.size() << " windows restored\n";
-    return failed > 0 ? 1 : 0;  // Section 1B: non-zero on any partial failure
+    if (!reconstruct_ok) std::cerr << "warning: layout reconstruction failed; restored layout may be incomplete\n";
+    return (failed > 0 || placement_error || !reconstruct_ok) ? 1 : 0;  // Section 1B partial failure
 }
 
 // Runs every precondition restore itself would check (WM detected, IPC
@@ -343,7 +469,7 @@ int run_doctor(const std::string& file_arg) {
         if (!ok) all_ok = false;
     };
 
-    auto backend = detect_backend(kDefaultTimeout);
+    auto backend = detect_backend(kDefaultIpcTimeout);
     check(backend != nullptr, backend ? ("window manager detected: " + backend->wm_name())
                                        : "window manager detected");
     if (!backend) {
@@ -445,11 +571,26 @@ int main(int argc, char** argv) {
     if (command == "restore") {
         std::string file_arg;
         bool dry_run = false, verbose = false;
+        std::chrono::milliseconds match_timeout = kDefaultMatchTimeout;
         for (size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "--dry-run") {
                 dry_run = true;
             } else if (args[i] == "--verbose") {
                 verbose = true;
+            } else if (args[i] == "--timeout") {
+                if (i + 1 >= args.size()) {
+                    std::cerr << "error: --timeout requires a positive integer number of seconds\n";
+                    print_usage();
+                    return 1;
+                }
+                const std::string value = args[++i];
+                if (!parse_positive_seconds(value, match_timeout)) {
+                    std::cerr << "error: invalid --timeout value: " << value
+                              << " (expected positive integer seconds, max " << kMaxRestoreTimeoutSeconds
+                              << ")\n";
+                    print_usage();
+                    return 1;
+                }
             } else if (args[i][0] != '-') {
                 file_arg = args[i];
             } else {
@@ -458,7 +599,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        return run_restore(file_arg, dry_run, verbose);
+        return run_restore(file_arg, dry_run, match_timeout, verbose);
     }
 
     if (command == "doctor") {

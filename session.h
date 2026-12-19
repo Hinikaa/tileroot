@@ -64,9 +64,23 @@ std::string render_pretty(const WorkspaceSession& ws);
 // regardless of which WM produced them or what order its IPC returned them.
 bool workspace_name_less(const WorkspaceSession& a, const WorkspaceSession& b);
 
-// Normalizes /proc/<pid>/cmdline argv for Chromium/Electron/Brave apps that
-// overwrite NUL separators with spaces in place, yielding a single-element
-// vector like {"/opt/brave-bin/brave --profile-directory=Default"}.
-// Leaves normal multi-element argv and space-free single-element argv untouched.
-// Strips a trailing " (deleted)" suffix from exe_path before prefix matching.
+// Normalizes /proc/<pid>/cmdline argv for:
+//  - Chromium/Electron/Brave apps that overwrite NUL separators with spaces in
+//    place, yielding a single-element vector like
+//    {"/opt/brave-bin/brave --profile-directory=Default"};
+//  - relative argv[0] values ("./foo", "../foo", "sub/dir/foo"), resolved via
+//    exe_path (from /proc/<pid>/exe) so saved sessions never contain an
+//    unlaunchable relative path;
+//  - Steam's internal steamwebhelper process, replaced with {"steam"}.
+// Leaves normal multi-element argv and space-free single-element argv
+// untouched. Strips a trailing " (deleted)" suffix from exe_path before use.
 std::vector<std::string> normalize_proc_cmdline(std::vector<std::string> argv, const std::string& exe_path);
+
+// Returns true if `argv0` is a relative executable path: starts with "./" or
+// "../", or contains '/' without a leading '/'.
+bool is_relative_executable_path(const std::string& argv0);
+
+// Restore-time normalization shared by every launch path: rewrites saved
+// Steam helper cmdlines (e.g. ["./steamwebhelper", ...]) to {"steam"} so
+// sessions saved before the dump-side fix still restore. Never invokes a shell.
+std::vector<std::string> normalize_restore_cmdline(std::vector<std::string> argv);

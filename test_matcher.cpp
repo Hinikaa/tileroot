@@ -4,7 +4,9 @@
 #include <cassert>
 #include <cstdio>
 #include <iostream>
+#include <limits>
 #include <string>
+#include <thread>
 
 #include "matcher.h"
 
@@ -40,6 +42,12 @@ static void test_spawn_nonexistent_binary_returns_nullopt() {
 static void test_spawn_empty_cmdline_returns_nullopt() {
     auto pid = spawn_process({});
     assert(!pid.has_value());
+}
+
+static void test_default_match_timeout_is_generous() {
+    WindowMatcher::Config cfg;
+    assert(cfg.timeout == std::chrono::milliseconds(15000));
+    assert(cfg.poll_interval == std::chrono::milliseconds(50));
 }
 
 // Section 2D — LaunchFailed (binary missing) must be reported immediately,
@@ -130,6 +138,72 @@ static void test_restore_all_respects_interrupt_flag() {
     assert(results[0].status == WindowMatcher::Status::Interrupted);
 }
 
+// M3: SIGINT during the launch loop must stop launching remaining slots and
+// mark them Interrupted (not spawn everything then time out).
+static void test_restore_all_interrupt_skips_remaining_spawns() {
+    WindowMatcher::Config cfg;
+    cfg.timeout = std::chrono::milliseconds(500);
+    cfg.poll_interval = std::chrono::milliseconds(5);
+    WindowMatcher matcher(cfg, [](const std::string&) { return std::vector<std::string>{}; },
+                           [](const std::string&, size_t, const WindowInfo&) {});
+
+    const std::string marker = "/tmp/tileroot_test_interrupt_marker_" + std::to_string(getpid());
+    std::remove(marker.c_str());
+    std::atomic<bool> interrupted{true};
+    auto results = matcher.restore_all(
+        {{"touch", {"/usr/bin/touch", marker}, 0, 0, 10, 10}}, &interrupted);
+    assert(results[0].status == WindowMatcher::Status::Interrupted);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    FILE* f = std::fopen(marker.c_str(), "r");
+    assert(f == nullptr);  // process must never have been spawned
+    if (f) std::fclose(f);
+    std::remove(marker.c_str());
+}
+
+// M3: interrupt arriving after one slot matched must leave the other pending
+// slot Interrupted, not Placed/TimedOut.
+static void test_restore_all_interrupt_after_partial_match() {
+    WindowMatcher::Config cfg;
+    cfg.timeout = std::chrono::milliseconds(500);
+    cfg.poll_interval = std::chrono::milliseconds(5);
+    std::atomic<bool> interrupted{false};
+    int calls = 0;
+    auto list_windows = [&calls](const std::string&) -> std::vector<std::string> {
+        ++calls;
+        if (calls == 1) return {"win-A"};
+        return {"win-A", "win-B"};
+    };
+    auto place = [&interrupted](const std::string& window_id, size_t, const WindowInfo&) {
+        if (window_id == "win-A") interrupted.store(true);
+    };
+    WindowMatcher matcher(cfg, list_windows, place);
+    std::vector<WindowInfo> slots = {
+        {"term", {"/usr/bin/true"}, 0, 0, 10, 10},
+        {"term", {"/usr/bin/true"}, 10, 0, 10, 10},
+    };
+    auto results = matcher.restore_all(slots, &interrupted);
+    assert(results[0].status == WindowMatcher::Status::Placed);
+    assert(results[0].window_id == "win-A");
+    assert(results[1].status == WindowMatcher::Status::Interrupted);
+}
+
+// M2: a huge programmatic timeout must saturate the deadline instead of
+// wrapping into the past and timing out every slot immediately.
+static void test_restore_all_huge_timeout_does_not_overflow_deadline() {
+    WindowMatcher::Config cfg;
+    cfg.timeout = std::chrono::milliseconds(std::numeric_limits<long long>::max());
+    cfg.poll_interval = std::chrono::milliseconds(5);
+    std::atomic<bool> interrupted{false};
+    auto list_windows = [&interrupted](const std::string&) -> std::vector<std::string> {
+        interrupted.store(true);
+        return {};
+    };
+    WindowMatcher matcher(cfg, list_windows, [](const std::string&, size_t, const WindowInfo&) {});
+    auto results = matcher.restore_all({{"term", {"/usr/bin/true"}, 0, 0, 10, 10}}, &interrupted);
+    assert(results[0].status == WindowMatcher::Status::Interrupted);  // polled, not instant TimedOut
+    assert(!results.empty());
+}
+
 static void test_restore_all_ignores_preexisting_windows() {
     WindowMatcher::Config cfg;
     cfg.timeout = std::chrono::milliseconds(200);
@@ -180,10 +254,14 @@ int main() {
     test_spawn_does_not_shell_interpret_cmdline();
     test_spawn_nonexistent_binary_returns_nullopt();
     test_spawn_empty_cmdline_returns_nullopt();
+    test_default_match_timeout_is_generous();
     test_restore_all_distinguishes_launch_failed_from_timeout();
     test_restore_all_honors_configured_timeout();
     test_restore_all_fifo_matches_same_class_in_slot_order();
     test_restore_all_respects_interrupt_flag();
+    test_restore_all_interrupt_skips_remaining_spawns();
+    test_restore_all_interrupt_after_partial_match();
+    test_restore_all_huge_timeout_does_not_overflow_deadline();
     test_restore_all_ignores_preexisting_windows();
     test_restore_all_caches_list_windows_per_tick();
     std::cout << "ok" << std::endl;

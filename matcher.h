@@ -15,7 +15,7 @@
 class WindowMatcher {
 public:
     struct Config {
-        std::chrono::milliseconds timeout{5000};   // Section 2A/6D: configurable so tests don't wait 5s
+        std::chrono::milliseconds timeout{15000};  // Section 2A/6D: configurable; heavy apps (Steam) need >5s
         std::chrono::milliseconds poll_interval{50};
     };
 

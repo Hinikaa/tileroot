@@ -1,5 +1,7 @@
 #include "session.h"
 
+#include <unistd.h>
+
 #include <cctype>
 #include <sstream>
 
@@ -212,8 +214,7 @@ bool workspace_name_less(const WorkspaceSession& a, const WorkspaceSession& b) {
 }
 
 std::vector<std::string> normalize_proc_cmdline(std::vector<std::string> argv, const std::string& exe_path) {
-    if (argv.size() != 1) return argv;
-    if (argv[0].find_first_of(" \t") == std::string::npos) return argv;
+    if (argv.empty()) return argv;
 
     std::string clean_exe = exe_path;
     static constexpr const char kDeleted[] = " (deleted)";
@@ -223,10 +224,11 @@ std::vector<std::string> normalize_proc_cmdline(std::vector<std::string> argv, c
         clean_exe.erase(clean_exe.size() - kDeletedLen);
     }
 
-    if (!clean_exe.empty() && argv[0] == clean_exe) {
-        return argv;
-    }
-
+    auto basename_of = [](const std::string& p) {
+        const size_t slash = p.find_last_of('/');
+        return slash == std::string::npos ? p : p.substr(slash + 1);
+    };
+    auto is_steamwebhelper = [&](const std::string& p) { return basename_of(p) == "steamwebhelper"; };
     auto split_ws = [](const std::string& s, std::vector<std::string>& out) {
         size_t i = 0;
         while (i < s.size()) {
@@ -238,17 +240,100 @@ std::vector<std::string> normalize_proc_cmdline(std::vector<std::string> argv, c
             i = j;
         }
     };
+    // A single element containing whitespace is either a legitimate path
+    // with spaces (e.g. "/opt/My App/bin") or a Chromium/Electron-style
+    // space-joined command line (e.g. "/usr/bin/app --flag"). Treat it as
+    // the latter only when it clearly looks like executable + arguments:
+    // the whole string is not itself an executable path, and either the
+    // first token is executable or a later token looks like a `-flag`.
+    // (This restores the old `access(argv[0], X_OK) != 0` split guard in a
+    // form that also works for paths whose target is temporarily absent.)
+    auto looks_like_space_joined = [&](const std::string& s) {
+        if (::access(s.c_str(), X_OK) == 0) return false;
+        std::vector<std::string> tokens;
+        split_ws(s, tokens);
+        if (tokens.size() < 2) return false;
+        if (::access(tokens[0].c_str(), X_OK) == 0) return true;
+        for (size_t i = 1; i < tokens.size(); ++i) {
+            if (!tokens[i].empty() && tokens[i][0] == '-') return true;
+        }
+        return false;
+    };
 
-    if (!clean_exe.empty() && argv[0].size() > clean_exe.size() &&
-        argv[0].compare(0, clean_exe.size(), clean_exe) == 0 &&
-        (argv[0][clean_exe.size()] == ' ' || argv[0][clean_exe.size()] == '\t')) {
-        std::vector<std::string> out;
-        out.push_back(clean_exe);
-        split_ws(argv[0].substr(clean_exe.size()), out);
-        return out;
+    if (argv.size() == 1 && argv[0].find_first_of(" \t") != std::string::npos) {
+        const std::string a = argv[0];
+        if (!clean_exe.empty() && a == clean_exe) {
+            // Exact executable path (possibly containing spaces): keep it whole.
+        } else if (!clean_exe.empty() && a.size() > clean_exe.size() &&
+                   a.compare(0, clean_exe.size(), clean_exe) == 0 &&
+                   (a[clean_exe.size()] == ' ' || a[clean_exe.size()] == '\t')) {
+            std::vector<std::string> out;
+            out.push_back(clean_exe);
+            split_ws(a.substr(clean_exe.size()), out);
+            argv = std::move(out);
+        } else if (!clean_exe.empty() && is_relative_executable_path(a)) {
+            // Resolve relative argv[0] before whitespace splitting. If the
+            // first token names the same executable as /proc/<pid>/exe
+            // (e.g. "./steamwebhelper --type=gpu"), split it into real argv;
+            // otherwise the whole string is a relative path with spaces
+            // (e.g. "./My App"), so resolving it yields exactly clean_exe
+            // with no spurious trailing argument.
+            std::vector<std::string> tokens;
+            split_ws(a, tokens);
+            if (!tokens.empty() && basename_of(tokens[0]) == basename_of(clean_exe)) {
+                tokens[0] = clean_exe;
+                argv = std::move(tokens);
+            } else {
+                argv = {clean_exe};
+            }
+        } else if (looks_like_space_joined(a)) {
+            std::vector<std::string> out;
+            split_ws(a, out);
+            if (!out.empty()) argv = std::move(out);
+        }
     }
 
-    std::vector<std::string> out;
-    split_ws(argv[0], out);
-    return out.empty() ? argv : out;
+    if (argv.empty()) return argv;
+    if (is_steamwebhelper(argv[0])) return {"steam"};
+    if (is_relative_executable_path(argv[0]) && !clean_exe.empty()) {
+        argv[0] = clean_exe;
+    }
+    if (is_steamwebhelper(argv[0])) return {"steam"};
+    return argv;
+}
+
+bool is_relative_executable_path(const std::string& argv0) {
+    if (argv0.empty() || argv0[0] == '/') return false;
+    if (argv0.rfind("./", 0) == 0 || argv0.rfind("../", 0) == 0) return true;
+    return argv0.find('/') != std::string::npos;
+}
+
+std::vector<std::string> normalize_restore_cmdline(std::vector<std::string> argv) {
+    if (argv.empty()) return argv;
+    static constexpr const char kDeleted[] = " (deleted)";
+    static constexpr size_t kDeletedLen = sizeof(kDeleted) - 1;
+    auto strip_deleted = [](std::string s) {
+        if (s.size() > kDeletedLen &&
+            s.compare(s.size() - kDeletedLen, kDeletedLen, kDeleted) == 0) {
+            s.erase(s.size() - kDeletedLen);
+        }
+        return s;
+    };
+    auto basename_of = [](const std::string& p) {
+        const size_t slash = p.find_last_of('/');
+        return slash == std::string::npos ? p : p.substr(slash + 1);
+    };
+    // Old saved sessions could contain a single space-joined element such as
+    // ["/path/steamwebhelper --type=gpu"] or "steamwebhelper (deleted)".
+    // Inspect only the leading whitespace-delimited token for the helper
+    // basename; normal multi-element argv (including shell metacharacters)
+    // is left untouched.
+    std::string first = argv[0];
+    if (argv.size() == 1) {
+        const size_t ws = first.find_first_of(" \t");
+        if (ws != std::string::npos) first = first.substr(0, ws);
+    }
+    if (basename_of(strip_deleted(first)) == "steamwebhelper") return {"steam"};
+    if (basename_of(strip_deleted(argv[0])) == "steamwebhelper") return {"steam"};
+    return argv;
 }

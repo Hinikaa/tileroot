@@ -1,6 +1,7 @@
 tileroot
 test_session
 test_matcher
+test_ipc
 *.o
 *.d
 *.tmp

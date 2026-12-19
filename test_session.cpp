@@ -2,6 +2,7 @@
 #include <iostream>
 
 #include "session.h"
+#include "timeout.h"
 
 using json = nlohmann::json;
 
@@ -198,6 +199,145 @@ static void test_normalize_proc_cmdline() {
         std::vector<std::string> untouched{"echo", "; rm -rf ~"};
         assert(normalize_proc_cmdline(untouched, "/bin/echo") == untouched);
     }
+    // M4: valid executable paths containing spaces must not be split when the
+    // whole string is the single argv element.
+    {
+        auto got = normalize_proc_cmdline({"/opt/My App/bin"}, "");
+        assert((got == std::vector<std::string>{"/opt/My App/bin"}));
+    }
+    {
+        auto got = normalize_proc_cmdline({"/opt/My App/bin"}, "/opt/My App/realbin");
+        assert((got == std::vector<std::string>{"/opt/My App/bin"}));
+    }
+    {
+        auto got = normalize_proc_cmdline({"/opt/My App/bin"}, "/opt/My App/bin");
+        assert((got == std::vector<std::string>{"/opt/My App/bin"}));
+    }
+    // Relative argv[0] with spaces resolves to exe_path with no spurious arg.
+    {
+        auto got = normalize_proc_cmdline({"./My App"}, "/opt/My App/bin");
+        assert((got == std::vector<std::string>{"/opt/My App/bin"}));
+    }
+    // Space-joined relative executable + flags still splits and resolves.
+    {
+        auto got = normalize_proc_cmdline({"./steamwebhelper --type=gpu"},
+                                          "/home/adam/.local/share/Steam/steamwebhelper");
+        assert((got == std::vector<std::string>{"steam"}));
+    }
+}
+
+static void test_normalize_proc_cmdline_steam_and_relative_paths() {
+    // Steam's internal CEF helper (even as a relative path saved by an old
+    // dump) must become a launchable `steam` command.
+    {
+        auto got = normalize_proc_cmdline(
+            {"./steamwebhelper", "-nocrashdialog", "-steampid=387987"}, "/home/adam/.local/share/Steam/steamwebhelper");
+        assert((got == std::vector<std::string>{"steam"}));
+    }
+    {
+        auto got = normalize_proc_cmdline(
+            {"/home/adam/.local/share/Steam/ubuntu12_64/steamwebhelper", "--type=gpu"}, "");
+        assert((got == std::vector<std::string>{"steam"}));
+    }
+    {
+        auto got = normalize_proc_cmdline({"steamwebhelper", "--flag"}, "");
+        assert((got == std::vector<std::string>{"steam"}));
+    }
+    // Relative argv[0] values are resolved via /proc/<pid>/exe (with any
+    // " (deleted)" suffix stripped), for both ./ and bare dir/ paths.
+    {
+        auto got = normalize_proc_cmdline({"./myapp", "--flag"}, "/opt/myapp/myapp");
+        assert((got == std::vector<std::string>{"/opt/myapp/myapp", "--flag"}));
+    }
+    {
+        auto got = normalize_proc_cmdline({"../bin/tool", "-x"}, "/opt/bin/tool (deleted)");
+        assert((got == std::vector<std::string>{"/opt/bin/tool", "-x"}));
+    }
+    {
+        auto got = normalize_proc_cmdline({"sub/dir/app"}, "/srv/app (deleted)");
+        assert((got == std::vector<std::string>{"/srv/app"}));
+    }
+    {
+        auto got = normalize_proc_cmdline({"plain-arg", "second"}, "/usr/bin/plain-arg");
+        assert((got == std::vector<std::string>{"plain-arg", "second"}));
+    }
+    assert(is_relative_executable_path("./foo"));
+    assert(is_relative_executable_path("../foo"));
+    assert(is_relative_executable_path("a/b"));
+    assert(!is_relative_executable_path("/abs/path"));
+    assert(!is_relative_executable_path("justname"));
+}
+
+static void test_normalize_restore_cmdline() {
+    // Already-saved sessions containing steamwebhelper must restore as steam.
+    {
+        auto got = normalize_restore_cmdline(
+            {"./steamwebhelper", "-nocrashdialog", "-steampid=387987", "-steampath=/home/adam/.local/share/Steam/steamrt64/steam"});
+        assert((got == std::vector<std::string>{"steam"}));
+    }
+    {
+        auto got = normalize_restore_cmdline({"/home/adam/.local/share/Steam/ubuntu12_64/steamwebhelper"});
+        assert((got == std::vector<std::string>{"steam"}));
+    }
+    // Normal cmdlines — including shell metacharacters as literal tokens —
+    // are left untouched.
+    {
+        std::vector<std::string> argv{"/bin/echo", "; touch /tmp/pwned", "$(id)"};
+        assert(normalize_restore_cmdline(argv) == argv);
+    }
+    {
+        std::vector<std::string> argv{"/usr/bin/brave", "--app-id=abc"};
+        assert(normalize_restore_cmdline(argv) == argv);
+    }
+    // M6: old saved sessions may contain a single space-joined element
+    // (or a "(deleted)" suffix) for steamwebhelper.
+    {
+        auto got = normalize_restore_cmdline({"steamwebhelper --type=gpu"});
+        assert((got == std::vector<std::string>{"steam"}));
+    }
+    {
+        auto got = normalize_restore_cmdline(
+            {"/home/adam/.local/share/Steam/ubuntu12_64/steamwebhelper --nocrashdialog --type=gpu"});
+        assert((got == std::vector<std::string>{"steam"}));
+    }
+    {
+        auto got = normalize_restore_cmdline({"steamwebhelper (deleted)"});
+        assert((got == std::vector<std::string>{"steam"}));
+    }
+    {
+        auto got = normalize_restore_cmdline({"/home/adam/.local/share/Steam/ubuntu12_64/steamwebhelper (deleted)"});
+        assert((got == std::vector<std::string>{"steam"}));
+    }
+    {
+        auto got = normalize_restore_cmdline(
+            {"/home/adam/.local/share/Steam/ubuntu12_64/steamwebhelper (deleted)", "--flag"});
+        assert((got == std::vector<std::string>{"steam"}));
+    }
+    // A single space-containing non-steam path is left intact.
+    {
+        auto got = normalize_restore_cmdline({"/opt/My App/bin"});
+        assert((got == std::vector<std::string>{"/opt/My App/bin"}));
+    }
+    assert(normalize_restore_cmdline({}).empty());
+}
+
+static void test_parse_positive_seconds_and_timeout_cap() {
+    std::chrono::milliseconds out{};
+    assert(!parse_positive_seconds("", out));
+    assert(!parse_positive_seconds("0", out));
+    assert(!parse_positive_seconds("-1", out));
+    assert(!parse_positive_seconds("12x", out));
+    assert(parse_positive_seconds("1", out));
+    assert(out == std::chrono::milliseconds(1000));
+    assert(parse_positive_seconds("86400", out));
+    assert(out == std::chrono::milliseconds(86400LL * 1000));
+    // M2: values that would overflow steady_clock deadline arithmetic are
+    // rejected, including the old boundary around LLONG_MAX / 1e9 seconds.
+    assert(!parse_positive_seconds("86401", out));
+    assert(!parse_positive_seconds("10000000000", out));
+    assert(!parse_positive_seconds("9223372036", out));
+    assert(!parse_positive_seconds("9223372037", out));
+    assert(!parse_positive_seconds("18446744073709551616", out));
 }
 
 int main() {
@@ -212,6 +352,9 @@ int main() {
     test_non_object_geometry_throws_schema_error();
     test_workspace_name_less_ordering_and_overflow();
     test_normalize_proc_cmdline();
+    test_normalize_proc_cmdline_steam_and_relative_paths();
+    test_normalize_restore_cmdline();
+    test_parse_positive_seconds_and_timeout_cap();
     std::cout << "ok" << std::endl;
     return 0;
 }

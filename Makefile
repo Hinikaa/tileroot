@@ -22,9 +22,13 @@ test_session: test_session.o session.o
 test_matcher: test_matcher.o matcher.o session.o
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o test_matcher test_matcher.o matcher.o session.o
 
-test: test_session test_matcher
+test_ipc: test_ipc.o ipc_i3.o ipc_hyprland.o ipc_socket.o backend.o x11_pid.o session.o
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o test_ipc test_ipc.o ipc_i3.o ipc_hyprland.o ipc_socket.o backend.o x11_pid.o session.o -lX11
+
+test: test_session test_matcher test_ipc
 	./test_session
 	./test_matcher
+	./test_ipc
 
 install: tileroot
 	install -Dm755 tileroot $(DESTDIR)$(PREFIX)/bin/tileroot
@@ -39,7 +43,7 @@ uninstall:
 	      $(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/tileroot.fish
 
 clean:
-	rm -f tileroot test_session test_matcher *.o *.d
+	rm -f tileroot test_session test_matcher test_ipc *.o *.d
 
 -include $(wildcard *.d)
 

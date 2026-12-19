@@ -13,12 +13,18 @@ extern char** environ;
 std::optional<pid_t> spawn_process(const std::vector<std::string>& cmdline) {
     if (cmdline.empty()) return std::nullopt;
 
+    // Saved sessions may predate dump-side normalization (e.g. Steam's
+    // internal steamwebhelper argv). Rewrite those here, centrally, before
+    // exec'ing — still as a literal argv array, never through a shell.
+    std::vector<std::string> normalized = normalize_restore_cmdline(cmdline);
+    if (normalized.empty()) return std::nullopt;
+
     // posix_spawn wants char* argv[], not const std::string — build a
     // throwaway mutable copy. Never system()/popen()/sh -c: cmdline came
     // from a session.json that may have been shared/downloaded (Section 3A).
     std::vector<char*> argv;
-    argv.reserve(cmdline.size() + 1);
-    for (const auto& arg : cmdline) argv.push_back(const_cast<char*>(arg.c_str()));
+    argv.reserve(normalized.size() + 1);
+    for (const auto& arg : normalized) argv.push_back(const_cast<char*>(arg.c_str()));
     argv.push_back(nullptr);
 
     pid_t pid;
@@ -43,6 +49,19 @@ std::vector<WindowMatcher::Result> WindowMatcher::restore_all(const std::vector<
     std::vector<size_t> pending;  // indices into slots/results still waiting for a match
 
     for (size_t i = 0; i < slots.size(); ++i) {
+        // SIGINT during launch: stop spawning further processes and report
+        // every not-yet-placed slot (including already-spawned ones still
+        // waiting for a window) as Interrupted rather than pretending they
+        // timed out or launching the rest of the session.
+        if (interrupted && interrupted->load()) {
+            for (size_t j = i; j < slots.size(); ++j) {
+                results[j] = {Status::Interrupted, slots[j].wm_class, ""};
+            }
+            for (size_t p : pending) {
+                results[p] = {Status::Interrupted, slots[p].wm_class, ""};
+            }
+            return results;
+        }
         if (spawn_process(slots[i].cmdline)) {
             pending.push_back(i);
         } else {
@@ -53,7 +72,13 @@ std::vector<WindowMatcher::Result> WindowMatcher::restore_all(const std::vector<
     // Seed claimed with pre-existing windows so windows already living on
     // other workspaces aren't mistaken for newly launched ones and stolen.
     std::unordered_set<std::string> claimed = pre_existing;
-    const auto deadline = std::chrono::steady_clock::now() + cfg_.timeout;
+    // Saturating deadline: a huge timeout must wait, never wrap past `now`
+    // and turn into an instant timeout.
+    const auto now = std::chrono::steady_clock::now();
+    const auto max_delta = std::chrono::steady_clock::time_point::max() - now;
+    const auto max_ms = std::chrono::duration_cast<std::chrono::milliseconds>(max_delta);
+    const auto deadline = cfg_.timeout >= max_ms ? std::chrono::steady_clock::time_point::max()
+                                                 : now + cfg_.timeout;
 
     while (!pending.empty() && std::chrono::steady_clock::now() < deadline) {
         if (interrupted && interrupted->load()) {

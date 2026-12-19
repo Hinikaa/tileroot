@@ -10,6 +10,8 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "ipc_socket.h"
 #include "x11_pid.h"
@@ -18,6 +20,7 @@ using json = nlohmann::json;
 
 namespace {
 constexpr uint32_t kRunCommand = 0;
+constexpr uint32_t kGetWorkspaces = 1;
 constexpr uint32_t kGetTree = 4;
 constexpr char kMagic[] = "i3-ipc";
 constexpr size_t kMagicLen = 6;
@@ -176,16 +179,6 @@ json layout_to_append_json(const LayoutNode& node) {
     };
 }
 
-std::string escape_i3_string(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        if (c == '\\' || c == '"') out += '\\';
-        out += c;
-    }
-    return out;
-}
-
 // Recursively collects every type=="workspace" node under `node` into
 // `out`. Real i3 nests workspaces inside a "content" con wrapper alongside
 // dockarea containers (for bars) rather than putting them directly under
@@ -262,6 +255,479 @@ WorkspaceSession build_workspace_session(const json& ws_node, const std::string&
 
 }  // namespace
 
+std::string escape_i3_string(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '\\' || c == '"') out += '\\';
+        out += c;
+    }
+    return out;
+}
+
+std::string quote_wm_string(const std::string& s, const std::string& wm_name) {
+    if (wm_name == "sway") {
+        // Sway's IPC parser (split_args/strip_quotes) does not unescape
+        // backslashes; it only strips unescaped quote delimiters. Use double
+        // quotes untouched normally (backslashes survive verbatim, not
+        // doubled), and switch to single quotes when the value contains a
+        // double quote so it does not terminate the argument.
+        const bool ends_with_backslash = !s.empty() && s.back() == '\\';
+        if (s.find('"') == std::string::npos && !ends_with_backslash) return "\"" + s + "\"";
+        if (s.find('\'') == std::string::npos) return "'" + s + "'";
+        if (s.find('"') == std::string::npos) return "\"" + s + "\"";
+    }
+    return "\"" + escape_i3_string(s) + "\"";
+}
+
+std::string workspace_switch_command(const std::string& workspace, const std::string& wm_name) {
+    return "workspace --no-auto-back-and-forth " + quote_wm_string(workspace, wm_name);
+}
+
+std::string build_place_window_command(const std::string& window_id, const WindowInfo& slot,
+                                       const std::string& target_workspace, bool is_floating,
+                                       const std::string& wm_name) {
+    std::string cmd = "[con_id=" + window_id +
+                      "] move --no-auto-back-and-forth container to workspace " +
+                      quote_wm_string(target_workspace, wm_name);
+    if (is_floating) {
+        cmd += ", floating enable, move position " + std::to_string(slot.x) + " " + std::to_string(slot.y);
+    } else {
+        cmd += ", floating disable";
+    }
+    if (slot.w > 0 && slot.h > 0) {
+        cmd += ", resize set " + std::to_string(slot.w) + " " + std::to_string(slot.h);
+    }
+    return cmd;
+}
+
+namespace {
+
+// Pruned effective tree used only by build_tree_restore_commands: unmatched
+// leaves vanish, splits with one survivor collapse to that child.
+struct EffNode {
+    enum class Kind { Leaf, Split };
+    Kind kind = Kind::Leaf;
+    bool split_v = false;
+    std::string con_id;
+    const WindowInfo* window = nullptr;
+    std::vector<EffNode> children;
+};
+
+std::optional<EffNode> prune_layout(const LayoutNode& node, const std::vector<std::string>& matched_ids,
+                                    size_t& pos) {
+    if (node.type == LayoutNode::Type::Window) {
+        const size_t idx = pos++;
+        const std::string id = idx < matched_ids.size() ? matched_ids[idx] : std::string();
+        if (id.empty() || !node.window) return std::nullopt;
+        EffNode leaf;
+        leaf.kind = EffNode::Kind::Leaf;
+        leaf.con_id = id;
+        leaf.window = &*node.window;
+        return leaf;
+    }
+    EffNode split;
+    split.kind = EffNode::Kind::Split;
+    split.split_v = node.type == LayoutNode::Type::SplitV;
+    for (const auto& child : node.children) {
+        if (auto pruned = prune_layout(child, matched_ids, pos)) {
+            split.children.push_back(std::move(*pruned));
+        }
+    }
+    if (split.children.empty()) return std::nullopt;
+    if (split.children.size() == 1) return std::move(split.children[0]);
+    return split;
+}
+
+std::string first_leaf_id(const EffNode& node) {
+    if (node.kind == EffNode::Kind::Leaf) return node.con_id;
+    return first_leaf_id(node.children.front());
+}
+
+template <typename Fn>
+void for_each_leaf(const EffNode& node, Fn&& fn) {
+    if (node.kind == EffNode::Kind::Leaf) {
+        fn(node);
+        return;
+    }
+    for (const auto& child : node.children) for_each_leaf(child, fn);
+}
+
+struct BBox {
+    long long left = 0, top = 0, right = 0, bottom = 0;
+    bool valid = false;
+};
+
+BBox node_bbox(const EffNode& node) {
+    if (node.kind == EffNode::Kind::Leaf) {
+        BBox box;
+        if (node.window) {
+            const long long x = node.window->x;
+            const long long y = node.window->y;
+            box.left = x;
+            box.top = y;
+            box.right = x + static_cast<long long>(node.window->w);
+            box.bottom = y + static_cast<long long>(node.window->h);
+            box.valid = true;
+        }
+        return box;
+    }
+    BBox box;
+    for (const auto& child : node.children) {
+        const BBox cb = node_bbox(child);
+        if (!cb.valid) continue;
+        if (!box.valid) {
+            box = cb;
+            continue;
+        }
+        box.left = std::min(box.left, cb.left);
+        box.top = std::min(box.top, cb.top);
+        box.right = std::max(box.right, cb.right);
+        box.bottom = std::max(box.bottom, cb.bottom);
+    }
+    return box;
+}
+
+class TreeCommandBuilder {
+public:
+    explicit TreeCommandBuilder(std::string wm_name) : wm_name_(std::move(wm_name)) {}
+
+    std::vector<std::string> marks;
+    std::unordered_map<const EffNode*, std::string> split_marks;
+
+    std::string new_mark() {
+        ++mark_seq_;
+        std::string mark = "tileroot_restore_" + std::to_string(mark_seq_);
+        marks.push_back(mark);
+        return mark;
+    }
+
+    void focus(WorkspaceTreeCommands& plan, const std::string& con_id) {
+        plan.build_commands.push_back("[con_id=" + con_id + "] focus");
+    }
+
+    void move_to_mark(WorkspaceTreeCommands& plan, const std::string& con_id, const std::string& mark) {
+        plan.build_commands.push_back("[con_id=" + con_id + "] move window to mark " + mark);
+    }
+
+    std::string wrap_leaf(WorkspaceTreeCommands& plan, const std::string& con_id, bool split_v) {
+        focus(plan, con_id);
+        plan.build_commands.push_back(split_v ? "splitv" : "splith");
+        plan.build_commands.push_back("focus parent");
+        std::string mark = new_mark();
+        plan.build_commands.push_back("mark --replace " + mark);
+        return mark;
+    }
+
+    // Invariant: `parent_mark`'s container currently has `initial_id` as its
+    // first child, where initial_id is the first matched leaf of node's first
+    // child. Extra leaves from the same workspace may still sit outside the
+    // container; each is pulled in at its turn.
+    void build_children(WorkspaceTreeCommands& plan, const EffNode& node, const std::string& parent_mark,
+                        const std::string& initial_id) {
+        const auto& children = node.children;
+        const EffNode& first_child = children[0];
+        size_t start = 1;
+        std::string prev_leaf = initial_id;
+
+        if (first_child.kind == EffNode::Kind::Split) {
+            // Wrapping a leaf only creates a new container when its parent
+            // already has a sibling; pull next child's first leaf in first.
+            const std::string lookahead = first_leaf_id(children[1]);
+            focus(plan, initial_id);
+            move_to_mark(plan, lookahead, parent_mark);
+            const std::string first_mark = wrap_leaf(plan, initial_id, first_child.split_v);
+            split_marks[&first_child] = first_mark;
+            build_children(plan, first_child, first_mark, initial_id);
+
+            const EffNode& second_child = children[1];
+            if (second_child.kind == EffNode::Kind::Leaf) {
+                prev_leaf = lookahead;
+            } else {
+                const std::string second_mark = wrap_leaf(plan, lookahead, second_child.split_v);
+                split_marks[&second_child] = second_mark;
+                build_children(plan, second_child, second_mark, lookahead);
+                prev_leaf = lookahead;
+            }
+            start = 2;
+        }
+
+        for (size_t i = start; i < children.size(); ++i) {
+            const EffNode& child = children[i];
+            const std::string leaf_id = first_leaf_id(child);
+            focus(plan, prev_leaf);
+            move_to_mark(plan, leaf_id, parent_mark);
+            if (child.kind == EffNode::Kind::Split) {
+                const std::string child_mark = wrap_leaf(plan, leaf_id, child.split_v);
+                split_marks[&child] = child_mark;
+                build_children(plan, child, child_mark, leaf_id);
+            }
+            prev_leaf = leaf_id;
+        }
+    }
+
+    std::string selector_for(const EffNode& child) const {
+        if (child.kind == EffNode::Kind::Leaf) return "[con_id=" + child.con_id + "]";
+        auto it = split_marks.find(&child);
+        if (it != split_marks.end()) return "[con_mark=" + it->second + "]";
+        // Every split child created by build_children is wrapped with a
+        // temporary mark; this fallback should be unreachable.
+        return "[con_id=" + first_leaf_id(child) + "]";
+    }
+
+    void append_resizes(WorkspaceTreeCommands& plan, const EffNode& node) {
+        if (node.kind == EffNode::Kind::Leaf) return;
+        for (size_t i = 0; i + 1 < node.children.size(); ++i) {
+            const EffNode& child = node.children[i];
+            const BBox box = node_bbox(child);
+            if (!box.valid) continue;
+            const long long dim = node.split_v ? (box.bottom - box.top) : (box.right - box.left);
+            if (dim <= 0) continue;
+            const std::string axis = node.split_v ? "height" : "width";
+            const std::string selector = selector_for(child);
+            plan.build_commands.push_back(selector + " resize set " + axis + " " + std::to_string(dim) + " px");
+            TreeResizeSpec spec;
+            spec.selector = selector;
+            spec.by_mark = child.kind == EffNode::Kind::Split;
+            spec.node_key = spec.by_mark ? split_marks[&child] : child.con_id;
+            spec.split_v = node.split_v;
+            spec.target_dim = dim;
+            plan.resize_specs.push_back(std::move(spec));
+        }
+        for (const auto& child : node.children) append_resizes(plan, child);
+    }
+
+private:
+    std::string wm_name_;
+    int mark_seq_ = 0;
+};
+
+bool is_output_bind_command(const std::string& cmd) {
+    return cmd.rfind("move workspace to output ", 0) == 0;
+}
+
+void collect_live_ids(const json& node, std::unordered_set<std::string>& ids) {
+    if (node.contains("id") && node["id"].is_number()) {
+        ids.insert(std::to_string(node["id"].get<long long>()));
+    }
+    if (node.contains("nodes")) {
+        for (const auto& child : node["nodes"]) collect_live_ids(child, ids);
+    }
+    if (node.contains("floating_nodes")) {
+        for (const auto& child : node["floating_nodes"]) collect_live_ids(child, ids);
+    }
+}
+
+bool node_matches_resize_spec(const json& node, const TreeResizeSpec& spec) {
+    if (spec.by_mark) {
+        if (!node.contains("marks") || !node["marks"].is_array()) return false;
+        for (const auto& mark : node["marks"]) {
+            if (mark.is_string() && mark.get<std::string>() == spec.node_key) return true;
+        }
+        return false;
+    }
+    if (!node.contains("id") || !node["id"].is_number()) return false;
+    return std::to_string(node["id"].get<long long>()) == spec.node_key;
+}
+
+bool find_live_dimension(const json& node, const TreeResizeSpec& spec, long long& out) {
+    if (node_matches_resize_spec(node, spec)) {
+        if (!node.contains("rect") || !node["rect"].is_object()) return false;
+        const json& rect = node["rect"];
+        out = spec.split_v ? rect.value("height", 0LL) : rect.value("width", 0LL);
+        return true;
+    }
+    if (node.contains("nodes")) {
+        for (const auto& child : node["nodes"]) {
+            if (find_live_dimension(child, spec, out)) return true;
+        }
+    }
+    if (node.contains("floating_nodes")) {
+        for (const auto& child : node["floating_nodes"]) {
+            if (find_live_dimension(child, spec, out)) return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+std::vector<WorkspaceTreeCommands> build_tree_restore_plan(
+    const std::vector<WorkspaceTreeRestore>& workspaces, const std::string& wm_name) {
+    std::vector<std::optional<EffNode>> pruned;
+    pruned.reserve(workspaces.size());
+    for (const auto& task : workspaces) {
+        if (!task.layout) {
+            pruned.push_back(std::nullopt);
+            continue;
+        }
+        size_t pos = 0;
+        pruned.push_back(prune_layout(*task.layout, task.matched_ids, pos));
+    }
+
+    TreeCommandBuilder builder(wm_name);
+    std::vector<WorkspaceTreeCommands> plans;
+
+    for (size_t i = 0; i < workspaces.size(); ++i) {
+        if (!pruned[i]) continue;
+        const auto& task = workspaces[i];
+        const auto& root = *pruned[i];
+        WorkspaceTreeCommands plan;
+        plan.workspace = task.workspace;
+
+        for_each_leaf(root, [&](const EffNode& leaf) { plan.matched_leaf_ids.push_back(leaf.con_id); });
+
+        // Prep: move every matched tiled leaf to its own target workspace
+        // before building any workspace, so launched windows sitting on
+        // another target workspace can't leak into the wrong tree.
+        const std::string ws_quoted = quote_wm_string(task.workspace, wm_name);
+        for_each_leaf(root, [&](const EffNode& leaf) {
+            plan.prep_commands.push_back("[con_id=" + leaf.con_id + "] floating disable");
+            plan.prep_commands.push_back("[con_id=" + leaf.con_id +
+                                         "] move --no-auto-back-and-forth container to workspace " + ws_quoted);
+        });
+
+        plan.build_commands.push_back(workspace_switch_command(task.workspace, wm_name));
+
+        const size_t marks_before = builder.marks.size();
+        if (root.kind == EffNode::Kind::Split) {
+            // Wrap the first leaf in the root container inside the workspace
+            // rather than relying on the workspace's own layout (which can be
+            // a flat splith full of already-launched siblings).
+            const std::string first_leaf = first_leaf_id(root);
+            builder.focus(plan, first_leaf);
+            plan.build_commands.push_back(root.split_v ? "splitv" : "splith");
+            plan.build_commands.push_back("focus parent");
+            const std::string root_mark = builder.new_mark();
+            builder.split_marks[&root] = root_mark;
+            plan.build_commands.push_back("mark --replace " + root_mark);
+            builder.build_children(plan, root, root_mark, first_leaf);
+            builder.append_resizes(plan, root);
+        }
+        // Marks stay alive through all resize commands and are only unmarked
+        // in cleanup (executed after the build/resize phase).
+        for (size_t mi = marks_before; mi < builder.marks.size(); ++mi) {
+            plan.cleanup_commands.push_back("unmark " + builder.marks[mi]);
+        }
+        plans.push_back(std::move(plan));
+    }
+    return plans;
+}
+
+std::vector<std::string> build_tree_restore_commands(const std::vector<WorkspaceTreeRestore>& workspaces,
+                                                     const std::string& wm_name) {
+    const std::vector<WorkspaceTreeCommands> plans = build_tree_restore_plan(workspaces, wm_name);
+    std::vector<std::string> commands;
+    // Global prep first so every matched leaf is on its own target workspace
+    // before any workspace tree is built.
+    for (const auto& plan : plans) {
+        commands.insert(commands.end(), plan.prep_commands.begin(), plan.prep_commands.end());
+    }
+    for (const auto& plan : plans) {
+        commands.insert(commands.end(), plan.build_commands.begin(), plan.build_commands.end());
+        commands.insert(commands.end(), plan.cleanup_commands.begin(), plan.cleanup_commands.end());
+    }
+    return commands;
+}
+
+std::string build_pairwise_resize_command(const TreeResizeSpec& spec, long long current_dim) {
+    const long long delta = spec.target_dim - current_dim;
+    if (delta == 0) return "";
+    const char* direction = spec.split_v ? "down" : "right";
+    const long long amount = delta > 0 ? delta : -delta;
+    return spec.selector + " resize " + (delta > 0 ? "grow " : "shrink ") + direction + " " +
+           std::to_string(amount) + " px";
+}
+
+bool execute_tree_restore_plan(const std::vector<WorkspaceTreeCommands>& plans, const TreeRestoreHooks& hooks) {
+    if (plans.empty()) return true;
+    if (!hooks.run_command) return false;
+    bool ok = true;
+
+    // Preflight every matched leaf against a fresh tree before touching any
+    // workspace: if a matched window vanished, abort that workspace's plan
+    // entirely instead of letting bare split/focus/mark commands drift onto
+    // an unrelated focused container.
+    std::unordered_set<std::string> live_ids;
+    const bool have_live_ids = static_cast<bool>(hooks.live_leaf_ids);
+    if (have_live_ids) {
+        if (!hooks.live_leaf_ids(live_ids)) {
+            std::cerr << "warning: could not query live tree before tree reconstruction\n";
+            return false;
+        }
+    }
+    std::vector<bool> preflight_ok(plans.size(), true);
+    for (size_t i = 0; i < plans.size(); ++i) {
+        if (!have_live_ids) continue;
+        for (const auto& id : plans[i].matched_leaf_ids) {
+            if (!live_ids.count(id)) {
+                preflight_ok[i] = false;
+                ok = false;
+                std::cerr << "warning: matched window " << id << " is no longer in the WM tree; skipping layout "
+                          << "reconstruction for workspace `" << plans[i].workspace << "`\n";
+                break;
+            }
+        }
+    }
+
+    // Global prep phase, fail-fast per workspace.
+    std::vector<bool> prep_ok = preflight_ok;
+    for (size_t i = 0; i < plans.size(); ++i) {
+        if (!prep_ok[i]) continue;
+        for (const auto& cmd : plans[i].prep_commands) {
+            if (!hooks.run_command(cmd)) {
+                if (is_output_bind_command(cmd)) continue;
+                prep_ok[i] = false;
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    // Build/resize/cleanup phase, fail-fast per workspace.
+    for (size_t i = 0; i < plans.size(); ++i) {
+        if (!prep_ok[i]) continue;
+        bool workspace_ok = true;
+        bool build_started = false;
+        for (const auto& cmd : plans[i].build_commands) {
+            build_started = true;
+            if (!hooks.run_command(cmd)) {
+                if (is_output_bind_command(cmd)) continue;  // disconnected output: warning only
+                workspace_ok = false;
+                ok = false;
+                break;
+            }
+        }
+        if (workspace_ok) {
+            for (const auto& spec : plans[i].resize_specs) {
+                std::optional<long long> current;
+                if (hooks.live_dimension) current = hooks.live_dimension(spec);
+                if (!current.has_value()) {
+                    std::cerr << "warning: could not determine live size for resize target " << spec.selector << "\n";
+                    workspace_ok = false;
+                    ok = false;
+                    break;
+                }
+                const std::string cmd = build_pairwise_resize_command(spec, *current);
+                if (cmd.empty()) continue;
+                if (!hooks.run_command(cmd)) {
+                    workspace_ok = false;
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (build_started) {
+            // Always run cleanup unmarks for marks that may have been created
+            // in this workspace, even after a build/resize failure.
+            for (const auto& cmd : plans[i].cleanup_commands) {
+                if (!hooks.run_command(cmd)) ok = false;
+            }
+        }
+    }
+    return ok;
+}
+
 std::string I3ProtocolBackend::socket_path(const char* env_var) {
     const char* v = std::getenv(env_var);
     return v ? std::string(v) : std::string();
@@ -300,6 +766,92 @@ json I3ProtocolBackend::request(uint32_t type, const std::string& payload) {
     } catch (const json::parse_error& e) {
         throw IpcMalformedResponseError(std::string("reply was not valid JSON: ") + e.what());
     }
+}
+
+bool I3ProtocolBackend::run_command(const std::string& cmd) {
+    json reply = request(kRunCommand, cmd);
+    if (!reply.is_array() || reply.empty()) {
+        std::cerr << "warning: WM returned no command result for `" << cmd << "`\n";
+        return false;
+    }
+    bool ok = true;
+    for (const auto& entry : reply) {
+        if (!entry.is_object() || !entry.value("success", false)) {
+            ok = false;
+            std::string detail;
+            if (entry.is_object()) {
+                if (entry.contains("error") && entry["error"].is_string()) detail = entry["error"].get<std::string>();
+                if (detail.empty() && entry.contains("input") && entry["input"].is_string())
+                    detail = entry["input"].get<std::string>();
+                if (detail.empty() && entry.value("parse_error", false)) detail = "parse error";
+            }
+            std::cerr << "warning: WM rejected command `" << cmd << "`";
+            if (!detail.empty()) std::cerr << " (" << detail << ")";
+            std::cerr << "\n";
+        }
+    }
+    return ok;
+}
+
+std::string I3ProtocolBackend::focused_workspace_name() {
+    try {
+        json workspaces = request(kGetWorkspaces, "");
+        if (workspaces.is_array()) {
+            for (const auto& ws : workspaces) {
+                if (ws.is_object() && ws.value("focused", false)) {
+                    return ws.value("name", "");
+                }
+            }
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "warning: could not query focused workspace before tree restore: " << e.what() << "\n";
+    }
+    return "";
+}
+
+bool I3ProtocolBackend::reconstruct_tree_layouts(const std::vector<WorkspaceTreeRestore>& workspaces) {
+    const std::vector<WorkspaceTreeCommands> plans = build_tree_restore_plan(workspaces, wm_name_);
+    if (plans.empty()) return true;
+
+    TreeRestoreHooks hooks;
+    hooks.run_command = [this](const std::string& cmd) { return this->run_command(cmd); };
+    hooks.live_leaf_ids = [this](std::unordered_set<std::string>& ids) {
+        try {
+            json tree = request(kGetTree, "");
+            collect_live_ids(tree, ids);
+            return true;
+        } catch (const std::exception& e) {
+            std::cerr << "warning: could not query live tree before tree reconstruction: " << e.what() << "\n";
+            return false;
+        }
+    };
+    hooks.live_dimension = [this](const TreeResizeSpec& spec) -> std::optional<long long> {
+        try {
+            json tree = request(kGetTree, "");
+            long long dim = 0;
+            if (find_live_dimension(tree, spec, dim)) return dim;
+            return std::nullopt;
+        } catch (const std::exception& e) {
+            std::cerr << "warning: could not query live tree while resizing: " << e.what() << "\n";
+            return std::nullopt;
+        }
+    };
+    return execute_tree_restore_plan(plans, hooks);
+}
+
+std::string I3ProtocolBackend::focused_workspace() { return focused_workspace_name(); }
+
+bool I3ProtocolBackend::focus_workspace(const std::string& workspace) {
+    if (workspace.empty()) return true;
+    return run_command(workspace_switch_command(workspace, wm_name_));
+}
+
+bool I3ProtocolBackend::bind_workspace_output(const std::string& workspace, const std::string& output) {
+    bool ok = true;
+    for (const auto& cmd : build_workspace_bind_commands(workspace, output, wm_name_)) {
+        if (!run_command(cmd)) ok = false;  // warning-only for a disconnected output
+    }
+    return ok;
 }
 
 std::vector<WorkspaceSession> I3ProtocolBackend::dump(const std::string& workspace_filter) {
@@ -357,7 +909,7 @@ std::vector<std::string> I3ProtocolBackend::list_windows(const std::string& wm_c
     return ids;
 }
 
-void I3ProtocolBackend::place_window(const std::string& window_id, const WindowInfo& slot,
+bool I3ProtocolBackend::place_window(const std::string& window_id, const WindowInfo& slot,
                                       const std::string& target_workspace, bool is_floating) {
     // window_id is a con id we parsed ourselves from our own IPC response
     // (an integer, re-serialized as a string) — safe to interpolate into
@@ -369,12 +921,9 @@ void I3ProtocolBackend::place_window(const std::string& window_id, const WindowI
     // (confirmed via live testing), so floating state must be forced
     // explicitly rather than assumed — "move position" is floating-only
     // and is skipped when placing a tiled fallback window.
-    std::string cmd = "[con_id=" + window_id + "] move to workspace \"" + escape_i3_string(target_workspace) + "\", ";
-    if (is_floating) {
-        cmd += "floating enable, move position " + std::to_string(slot.x) + " " + std::to_string(slot.y) + ", ";
-    }
-    cmd += "resize set " + std::to_string(slot.w) + " " + std::to_string(slot.h);
-    request(kRunCommand, cmd);
+    const std::string cmd =
+        build_place_window_command(window_id, slot, target_workspace, is_floating, wm_name_);
+    return run_command(cmd);
 }
 
 bool I3ProtocolBackend::prepare_tree_layout(const LayoutNode& layout, const std::string& target_workspace) {
@@ -386,10 +935,7 @@ bool I3ProtocolBackend::prepare_tree_layout(const LayoutNode& layout, const std:
     // Focus the target workspace first — append_layout inserts into
     // whatever's currently focused, and the workspace-empty check in
     // main.cpp's restore() already guarantees this one has nothing in it.
-    json focus_reply = request(kRunCommand, "workspace \"" + escape_i3_string(target_workspace) + "\"");
-    if (!focus_reply.is_array() || focus_reply.empty() || !focus_reply[0].value("success", false)) {
-        return false;
-    }
+    if (!run_command(workspace_switch_command(target_workspace, wm_name_))) return false;
 
     json append_json = layout_to_append_json(layout);
     std::string tmp_path = "/tmp/tileroot-layout-XXXXXX";
@@ -417,14 +963,12 @@ bool I3ProtocolBackend::prepare_tree_layout(const LayoutNode& layout, const std:
         return false;
     }
 
-    json append_reply;
     try {
-        append_reply = request(kRunCommand, "append_layout " + actual_path);
+        const bool ok = run_command("append_layout " + actual_path);
+        std::remove(actual_path.c_str());
+        return ok;
     } catch (const std::exception&) {
         std::remove(actual_path.c_str());
         return false;
     }
-    std::remove(actual_path.c_str());
-
-    return append_reply.is_array() && !append_reply.empty() && append_reply[0].value("success", false);
 }

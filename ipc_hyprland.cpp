@@ -26,6 +26,28 @@ std::string HyprlandBackend::socket_dir() {
     return base + "/hypr/" + sig;
 }
 
+std::string hyprland_workspace_target(const std::string& workspace) {
+    if (workspace.empty()) return "";
+    if (workspace.rfind("special:", 0) == 0) return workspace;
+    const bool negative = workspace[0] == '-';
+    const size_t start = negative ? 1 : 0;
+    if (start < workspace.size() &&
+        std::all_of(workspace.begin() + static_cast<std::ptrdiff_t>(start), workspace.end(),
+                    [](unsigned char c) { return c >= '0' && c <= '9'; })) {
+        return workspace;
+    }
+    return "name:" + workspace;
+}
+
+bool hyprland_command_reply_ok(const std::string& reply) {
+    auto is_space = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; };
+    size_t begin = 0;
+    while (begin < reply.size() && is_space(static_cast<unsigned char>(reply[begin]))) ++begin;
+    size_t end = reply.size();
+    while (end > begin && is_space(static_cast<unsigned char>(reply[end - 1]))) --end;
+    return reply.compare(begin, end - begin, "ok") == 0;
+}
+
 HyprlandBackend::HyprlandBackend(std::chrono::milliseconds ipc_timeout) : timeout_(ipc_timeout) {
     std::string dir = socket_dir();
     if (dir.empty()) {
@@ -39,6 +61,24 @@ std::string HyprlandBackend::send_command(const std::string& cmd) {
     UnixSocket sock(command_socket_path_, timeout_);
     sock.write_all(cmd);
     return sock.read_until_eof();
+}
+
+bool HyprlandBackend::dispatch(const std::string& cmd) {
+    try {
+        const std::string reply = send_command(cmd);
+        if (hyprland_command_reply_ok(reply)) return true;
+        std::string detail = reply;
+        while (!detail.empty() && (detail.back() == '\n' || detail.back() == '\r' || detail.back() == ' ')) {
+            detail.pop_back();
+        }
+        std::cerr << "warning: Hyprland rejected command `" << cmd << "`";
+        if (!detail.empty()) std::cerr << " (" << detail << ")";
+        std::cerr << "\n";
+        return false;
+    } catch (const std::exception& e) {
+        std::cerr << "warning: Hyprland IPC failed for `" << cmd << "`: " << e.what() << "\n";
+        return false;
+    }
 }
 
 void HyprlandBackend::check_version() {
@@ -201,23 +241,41 @@ std::vector<std::string> HyprlandBackend::list_windows(const std::string& wm_cla
     return ids;
 }
 
-void HyprlandBackend::place_window(const std::string& window_id, const WindowInfo& slot,
+bool HyprlandBackend::place_window(const std::string& window_id, const WindowInfo& slot,
                                     const std::string& target_workspace, bool is_floating) {
     // window_id is a client "address" we parsed ourselves from our own IPC
     // response — safe to interpolate (Section 3B: structured, not
     // string-built from arbitrary/untrusted data). Workspace move (silent —
     // doesn't switch the user's focus) must happen before positioning, same
     // reasoning as the sway/i3 backend.
-    send_command("dispatch movetoworkspacesilent name:" + target_workspace + ",address:" + window_id);
+    const std::string target = hyprland_workspace_target(target_workspace);
+    if (target.empty()) {
+        std::cerr << "warning: cannot place window " << window_id << ": empty target workspace name\n";
+        return false;
+    }
+    if (!dispatch("dispatch movetoworkspacesilent " + target + ",address:" + window_id)) return false;
     // Applying the same fix confirmed live on i3 (a relaunched window
     // defaults to tiled, floating state must be forced explicitly) by
     // analogy — Hyprland's `setfloating` dispatcher sets floating state on
     // (as opposed to `togglefloating`, which would risk going the wrong way
     // if the window somehow already floated by default). NOT live-verified
     // against a real Hyprland session — see README Status.
-    if (is_floating) send_command("dispatch setfloating address:" + window_id);
-    send_command("dispatch movewindowpixel exact " + std::to_string(slot.x) + " " + std::to_string(slot.y) +
-                 ",address:" + window_id);
-    send_command("dispatch resizewindowpixel exact " + std::to_string(slot.w) + " " + std::to_string(slot.h) +
-                 ",address:" + window_id);
+    if (is_floating) {
+        if (!dispatch("dispatch setfloating address:" + window_id)) return false;
+        if (!dispatch("dispatch movewindowpixel exact " + std::to_string(slot.x) + " " +
+                      std::to_string(slot.y) + ",address:" + window_id)) {
+            return false;
+        }
+        if (slot.w > 0 && slot.h > 0) {
+            if (!dispatch("dispatch resizewindowpixel exact " + std::to_string(slot.w) + " " +
+                          std::to_string(slot.h) + ",address:" + window_id)) {
+                return false;
+            }
+        }
+    } else {
+        // movewindowpixel/resizewindowpixel only apply to floating windows;
+        // tiled windows are laid out by Hyprland itself.
+        if (!dispatch("dispatch settiled address:" + window_id)) return false;
+    }
+    return true;
 }
